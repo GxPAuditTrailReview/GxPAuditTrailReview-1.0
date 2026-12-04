@@ -1,0 +1,68 @@
+@page
+@model AuditTrailReview.WebApp.Pages.AdminPanel.SystemLog.DetailsModel
+
+@{
+    ViewData["Title"] = $"System Log Entry {Model.Entry.Id}";
+}
+
+<partial name="_Breadcrumb" model="@(new[] { new BreadcrumbItem("Admin Panel"), new BreadcrumbItem("System log", "/AdminPanel/SystemLog/Index"), new BreadcrumbItem($"Entry {Model.Entry.Id}") })" />
+
+<hr />
+
+<div class="mb-3">
+    <a asp-page="./Index" class="btn btn-outline-secondary">
+        <i class="bi bi-arrow-left"></i> Back to list
+    </a>
+    @if (!string.IsNullOrEmpty(Model.Entry.CorrelationId))
+    {
+        <a asp-page="./Index" asp-route-CorrelationId="@Model.Entry.CorrelationId" class="btn btn-outline-primary" id="showCorrelated">
+            Show all entries for this correlation ID
+        </a>
+    }
+</div>
+
+<dl class="row" id="systemLogEntry">
+    <dt class="col-sm-3">@Html.DisplayNameFor(m => m.Entry.TimeStamp) (UTC)</dt>
+    <dd class="col-sm-9"><utc-datetime value="Model.Entry.TimeStamp" /></dd>
+
+    <dt class="col-sm-3">@Html.DisplayNameFor(m => m.Entry.Level)</dt>
+    <dd class="col-sm-9">@Model.Entry.Level</dd>
+
+    <dt class="col-sm-3">@Html.DisplayNameFor(m => m.Entry.ErrorCode)</dt>
+    <dd class="col-sm-9">@Model.Entry.ErrorCode</dd>
+
+    <dt class="col-sm-3">@Html.DisplayNameFor(m => m.Entry.Application)</dt>
+    <dd class="col-sm-9">@Model.Entry.Application</dd>
+
+    <dt class="col-sm-3">@Html.DisplayNameFor(m => m.Entry.SourceContext)</dt>
+    <dd class="col-sm-9 text-break">@Model.Entry.SourceContext</dd>
+
+    <dt class="col-sm-3">@Html.DisplayNameFor(m => m.Entry.CorrelationId)</dt>
+    <dd class="col-sm-9 text-break">@Model.Entry.CorrelationId</dd>
+
+    <dt class="col-sm-3">@Html.DisplayNameFor(m => m.Entry.Message)</dt>
+    <dd class="col-sm-9 text-break">@Model.Entry.Message</dd>
+
+    <dt class="col-sm-3">@Html.DisplayNameFor(m => m.Entry.MessageTemplate)</dt>
+    <dd class="col-sm-9 text-break"><code>@Model.Entry.MessageTemplate</code></dd>
+</dl>
+
+<h5>@Html.DisplayNameFor(m => m.Entry.Exception)</h5>
+@if (string.IsNullOrEmpty(Model.Entry.Exception))
+{
+    <p class="text-muted">None.</p>
+}
+else
+{
+    <pre class="border rounded p-2 bg-body-tertiary small" style="white-space: pre-wrap; max-height: 32rem; overflow: auto;" id="systemLogException">@Model.Entry.Exception</pre>
+}
+
+<h5>@Html.DisplayNameFor(m => m.Entry.Properties)</h5>
+@if (string.IsNullOrEmpty(Model.Entry.Properties))
+{
+    <p class="text-muted">None.</p>
+}
+else
+{
+    <pre class="border rounded p-2 bg-body-tertiary small" style="white-space: pre-wrap; max-height: 20rem; overflow: auto;">@Model.Entry.Properties</pre>
+}

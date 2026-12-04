@@ -1,0 +1,21 @@
+{{- /* Services of the three HTTP apps (the worker has no HTTP endpoint). Routed to by gateway.yaml. */ -}}
+{{- range $name := list "api" "webapp" "mcp" }}
+{{- if (index $.Values.apps $name).enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $.Release.Name }}-{{ $name }}
+  labels:
+    {{- include "atr.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $name }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "atr.selector" (dict "root" $ "name" $name) | nindent 4 }}
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+{{- end }}
+{{- end }}

@@ -1,0 +1,16 @@
+@model AuditTrailReview.Model.SystemRiskClass?
+@* Colour badge for a system's risk class (FC-04). NULL = not assessed. Text is always shown, so colour is never the only cue. *@
+@if (Model is null)
+{
+    <span class="badge bg-secondary" title="No risk class has been assigned to this system">Not assessed</span>
+}
+else
+{
+    var css = Model.Value switch
+    {
+        AuditTrailReview.Model.SystemRiskClass.High   => "bg-danger",
+        AuditTrailReview.Model.SystemRiskClass.Medium => "bg-warning text-dark",
+        _                                             => "bg-success"
+    };
+    <span class="badge @css">@Model.Value</span>
+}

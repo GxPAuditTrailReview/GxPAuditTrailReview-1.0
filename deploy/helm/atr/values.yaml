@@ -1,0 +1,105 @@
+# Values for one customer environment. pipelines/pipeline-deploy-on-azure-cloud-container-aks.yml fills in everything
+# marked "set by the pipeline" from the foundation.bicep / aks.bicep outputs; the rest are defaults.
+# The design mirrors deploy/infra/apps.bicep (the Container Apps flavor); keep the two in step.
+
+image:
+  registry: ""          # set by the pipeline: <acr>.azurecr.io
+  tag: ""               # set by the pipeline: the image tag built in the Build stage
+  pullPolicy: IfNotPresent
+
+azure:
+  tenantId: ""          # set by the pipeline
+  identityClientId: ""  # set by the pipeline: client id of the apps' user-assigned managed identity
+  keyVaultName: ""      # set by the pipeline; holds atr-encryption-key and atr-admin-password
+
+sql:
+  serverFqdn: ""        # set by the pipeline
+  database: GxPAuditTrail
+
+# Initial WebApp admin (SeedAccount:Email). The password is the Key Vault secret atr-admin-password.
+seedAccount:
+  email: ""             # set by the pipeline
+
+# Range the Gateway's pods forward from (the podCidr in aks.bicep; keep the two the same);
+# trusted for X-Forwarded-* by the WebApp (Security/ForwardedHeadersSetup.cs).
+forwardedHeaders:
+  knownNetworks:
+    - 10.244.0.0/16
+
+# Must match aks.bicep's serviceAccountName (the federated credential's subject).
+serviceAccount:
+  name: atr-app
+
+gateway:
+  # Application routing Gateway API implementation, enabled in aks.bicep.
+  className: approuting-istio
+  # Static public IP created by aks.bicep. The cluster identity needs Network Contributor on
+  # its resource group (granted by the pipeline).
+  publicIp:
+    name: ""            # set by the pipeline
+    resourceGroup: ""   # set by the pipeline
+  # Overall request limit on the WebApp and API routes (Gateway API duration), long enough for
+  # 750 MiB uploads over a slow line. The size limit itself is enforced by the apps
+  # ([RequestSizeLimit] on Scan.cshtml.cs and ScanProcessingController.cs): AKS does not support
+  # configuring a body-size limit on this gateway.
+  uploadTimeout: 1h
+  tls:
+    # letsencrypt: cert-manager issues one certificate per host (HTTP-01, needs public DNS).
+    # secret:      use an existing kubernetes.io/tls secret (secretName) covering all hosts, in
+    #              the release's namespace.
+    mode: letsencrypt
+    secretName: ""
+    # Cluster-wide name: use a different one per environment if several share a cluster.
+    clusterIssuer: atr-letsencrypt
+    createClusterIssuer: true
+    acmeEmail: ""       # empty = seedAccount.email
+    acmeServer: https://acme-v02.api.letsencrypt.org/directory
+
+apps:
+  # Worker: exactly one replica, stopped before the new one starts (Recreate). Jobs are processed
+  # one at a time (ScanUploadJobPoller), and a job left in Processing is only requeued at process
+  # start (RecoverStuckWorkerJobsAsync); Kubernetes restarting the pod plays the role of the
+  # Windows Service's "sc failure" auto-restart. No route, no probe (no HTTP endpoint).
+  worker:
+    enabled: true
+    repository: atr-worker
+    imageTag: ""        # empty = image.tag; the pipeline sets it to roll the worker out first
+    replicas: 1
+    terminationGracePeriodSeconds: 60
+    resources:
+      requests: { cpu: 500m, memory: 2Gi }
+      limits: { memory: 3Gi }
+
+  api:
+    enabled: true
+    repository: atr-api
+    imageTag: ""
+    replicas: 1
+    host: ""            # set by the pipeline, e.g. api.atr.example.com
+    resources:
+      requests: { cpu: 250m, memory: 512Mi, ephemeral-storage: 1Gi }
+      limits: { memory: 1Gi, ephemeral-storage: 4Gi }
+
+  # WebApp: one replica, Recreate. ASP.NET Data Protection keys are not persisted (nothing calls
+  # PersistKeysTo*), so a second replica would break login cookies and every restart signs
+  # users out. Immediate-tier uploads (10-50 MB) live in this pod's memory and are marked Failed
+  # on restart (FailStuckImmediateJobsAsync).
+  webapp:
+    enabled: true
+    repository: atr-webapp
+    imageTag: ""
+    replicas: 1
+    host: ""            # set by the pipeline, e.g. atr.example.com
+    resources:
+      requests: { cpu: 500m, memory: 1Gi, ephemeral-storage: 1Gi }
+      limits: { memory: 2Gi, ephemeral-storage: 4Gi }
+
+  mcp:
+    enabled: true
+    repository: atr-mcp
+    imageTag: ""
+    replicas: 1
+    host: ""            # set by the pipeline, e.g. mcp.atr.example.com
+    resources:
+      requests: { cpu: 100m, memory: 256Mi }
+      limits: { memory: 1Gi }

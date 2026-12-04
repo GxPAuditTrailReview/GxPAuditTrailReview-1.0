@@ -1,0 +1,6 @@
+apiVersion: v2
+name: atr
+description: GxPAuditTrailReview on Kubernetes (AKS) - WebApp, IntegrationHub API, Worker Service and MCP server against Azure SQL
+type: application
+version: 1.0.0
+appVersion: "1.0"

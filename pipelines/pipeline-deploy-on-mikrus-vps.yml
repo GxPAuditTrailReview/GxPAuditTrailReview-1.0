@@ -1,0 +1,108 @@
+# Creates (or updates) one environment on a Mikrus VPS from nothing but SSH access: packages this
+# checkout, uploads it, installs Docker if missing, generates the secrets once and starts
+# docker/docker-compose.postgres.yml (PostgreSQL, WebApp, API, Worker, MCP, backups).
+# Run manually (trigger: none). The remote logic is deploy/mikrus/remote-deploy.sh.
+#
+# One-time setup per Azure DevOps project:
+#   - Pipelines > New pipeline > existing YAML > this file.
+#   - Add a SECRET variable named VPS_SSH_PASSWORD to the pipeline (Edit > Variables > New variable,
+#     tick "Keep this value secret"). It is deliberately not a runtime parameter: parameters are
+#     visible in the run details, secret variables are not.
+#
+# One environment per VPS: fixed folder /var/AuditTrailReview, ports 8080 (WebApp), 8081 (API),
+# 8082 (MCP). Re-running redeploys the code and keeps the data and the generated .env. The Postgres
+# password, encryption key and initial admin password are generated on the VPS on the first run into
+# /var/AuditTrailReview/.env (chmod 600) and are never printed in this log.
+# Domains/port mapping (8080 -> webapp subdomain, 8082 -> mcp) are set in the Mikrus panel.
+# See AuditTrailReview.Docs/CICD/Run docker compose on VPS.md.
+
+trigger: none
+pr: none
+
+name: 'Mikrus deploy $(Date:yyyyMMdd)$(Rev:.r)'
+
+parameters:
+- name: sshHost
+  displayName: 'VPS host (e.g. srvXX.mikr.us)'
+  type: string
+- name: sshPort
+  displayName: 'SSH port'
+  type: string
+  default: '22'
+- name: sshUser
+  displayName: 'SSH user'
+  type: string
+  default: root
+- name: adminEmail
+  displayName: 'E-mail of the initial WebApp admin (password is generated on the VPS)'
+  type: string
+- name: resetDatabase
+  displayName: 'DESTROYS ALL DATA: remove the database volume before starting'
+  type: boolean
+  default: false
+- name: agentPool
+  displayName: 'Agent pool (keep "Azure Pipelines" for Microsoft-hosted ubuntu-latest, or type a self-hosted pool name)'
+  type: string
+  default: Azure Pipelines
+
+jobs:
+- job: Deploy
+  displayName: 'Deploy to Mikrus VPS'
+  timeoutInMinutes: 60
+  pool:
+    ${{ if eq(parameters.agentPool, 'Azure Pipelines') }}:
+      vmImage: ubuntu-latest
+    ${{ else }}:
+      name: ${{ parameters.agentPool }}
+  steps:
+  - checkout: self
+
+  - bash: |
+      set -euo pipefail
+      [ -n "${SSHPASS:-}" ] || { echo "Secret variable VPS_SSH_PASSWORD is not set (see the header of this pipeline)." >&2; exit 1; }
+      ATR_HOST="$(echo "$ATR_HOST" | xargs)"; ATR_USER="$(echo "$ATR_USER" | xargs)"; ATR_PORT="$(echo "$ATR_PORT" | xargs)"
+      [[ "$ATR_PORT" =~ ^[0-9]+$ ]] || { echo "sshPort must be a number." >&2; exit 1; }
+      [[ "$ATR_EMAIL" =~ ^[^@\ \'\"]+@[^@\ \'\"]+$ ]] || { echo "adminEmail is not a valid e-mail." >&2; exit 1; }
+      # Trim stray whitespace from pasted values, then say exactly which value is wrong.
+      [[ "$ATR_HOST" =~ ^[A-Za-z0-9._:-]+$ ]] || { echo "sshHost '$ATR_HOST' is invalid: give only the host name or IP (no 'ssh', 'user@' or port)." >&2; exit 1; }
+      [[ "$ATR_USER" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "sshUser '$ATR_USER' is invalid." >&2; exit 1; }
+      echo "##vso[task.setsecret]$SSHPASS"
+      echo "##vso[build.updatebuildnumber]Mikrus deploy - $ATR_HOST - $(Build.BuildId)"
+      sudo apt-get install -y -qq sshpass
+    displayName: 'Validate parameters, install sshpass'
+    env:
+      SSHPASS: $(VPS_SSH_PASSWORD)
+      ATR_HOST: ${{ parameters.sshHost }}
+      ATR_PORT: ${{ parameters.sshPort }}
+      ATR_USER: ${{ parameters.sshUser }}
+      ATR_EMAIL: ${{ parameters.adminEmail }}
+
+  - bash: |
+      set -euo pipefail
+      tar czf "$(Agent.TempDirectory)/atr-code.tgz" -C "$(Build.SourcesDirectory)" \
+        --exclude=.git --exclude=bin --exclude=obj --exclude=backups --exclude=.env .
+      ls -lh "$(Agent.TempDirectory)/atr-code.tgz"
+    displayName: 'Package the code'
+
+  - bash: |
+      set -euo pipefail
+      ATR_HOST="$(echo "$ATR_HOST" | xargs)"; ATR_USER="$(echo "$ATR_USER" | xargs)"; ATR_PORT="$(echo "$ATR_PORT" | xargs)"
+      # The password travels in the SSHPASS environment variable (sshpass -e), never on a command line.
+      SSH_OPTS=(-o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 -o PreferredAuthentications=password,keyboard-interactive -o PubkeyAuthentication=no)
+      sshpass -e scp "${SSH_OPTS[@]}" -P "$ATR_PORT" "$(Agent.TempDirectory)/atr-code.tgz" "$ATR_USER@$ATR_HOST:/tmp/atr-code.tgz"
+      sshpass -e ssh "${SSH_OPTS[@]}" -p "$ATR_PORT" "$ATR_USER@$ATR_HOST" \
+        "bash -s -- /tmp/atr-code.tgz '$ATR_EMAIL' '$ATR_RESET'" < "$(Build.SourcesDirectory)/deploy/mikrus/remote-deploy.sh"
+      echo
+      echo "WebApp:  http://$ATR_HOST:8080  (map a Mikrus subdomain to port 8080 for HTTPS)"
+      echo "MCP:     http://$ATR_HOST:8082/mcp"
+      echo "Admin:   $ATR_EMAIL"
+      echo "The generated admin password is in /var/AuditTrailReview/.env on the VPS (SEED_ADMIN_PASSWORD):"
+      echo "  ssh -p $ATR_PORT $ATR_USER@$ATR_HOST grep SEED_ADMIN_PASSWORD /var/AuditTrailReview/.env"
+    displayName: 'Upload and deploy'
+    env:
+      SSHPASS: $(VPS_SSH_PASSWORD)
+      ATR_HOST: ${{ parameters.sshHost }}
+      ATR_PORT: ${{ parameters.sshPort }}
+      ATR_USER: ${{ parameters.sshUser }}
+      ATR_EMAIL: ${{ parameters.adminEmail }}
+      ATR_RESET: ${{ lower(parameters.resetDatabase) }}

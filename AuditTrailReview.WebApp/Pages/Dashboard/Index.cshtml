@@ -1,0 +1,233 @@
+﻿@page
+@model AuditTrailReview.WebApp.Pages.Dashboard.IndexModel
+@{
+    ViewData["Title"] = "Dashboard";
+}
+
+<partial name="_Breadcrumb" model="@(new[] { new BreadcrumbItem("Dashboard") })" />
+<hr />
+
+<!-- Statistics Cards: one compact line each ("Label: value") -->
+<div class="row g-2 mb-4">
+    <div class="col-sm-6 col-md-3">
+        <a asp-page="/Scan/Index" class="text-decoration-none d-block h-100" title="Show all scans">
+        <div class="card text-white bg-primary shadow-sm h-100">
+            <div class="card-body py-2 px-3 d-flex align-items-center gap-2">
+                <i class="bi bi-file-earmark-text"></i>
+                <span class="fw-semibold">Total scans:</span>
+                <span class="stat-value fs-4 fw-bold ms-auto">@Model.TotalScans</span>
+            </div>
+        </div>
+        </a>
+    </div>
+    <div class="col-sm-6 col-md-3">
+        <a asp-page="/System/Index" class="text-decoration-none d-block h-100" title="Show all systems">
+        <div class="card text-white bg-success shadow-sm h-100">
+            <div class="card-body py-2 px-3 d-flex align-items-center gap-2">
+                <i class="bi bi-hdd-network"></i>
+                <span class="fw-semibold">Systems:</span>
+                <span class="stat-value fs-4 fw-bold ms-auto">@Model.TotalSystems</span>
+            </div>
+        </div>
+        </a>
+    </div>
+    <div class="col-sm-6 col-md-3">
+        <a asp-page="/Scan/Index" asp-route-Filter="overdue" class="text-decoration-none d-block h-100"
+           title="Show the scans whose review period end has passed">
+        <div class="card text-white bg-warning shadow-sm h-100">
+            <div class="card-body py-2 px-3 d-flex align-items-center gap-2">
+                <i class="bi bi-alarm"></i>
+                <span class="fw-semibold">Overdue reviews:</span>
+                <span class="stat-value fs-4 fw-bold ms-auto">@Model.OverdueReviews</span>
+            </div>
+        </div>
+        </a>
+    </div>
+    <div class="col-sm-6 col-md-3">
+        <div class="card text-white bg-info shadow-sm h-100">
+            <div class="card-body py-2 px-3 d-flex align-items-center gap-2">
+                <i class="bi bi-hourglass-split"></i>
+                <span class="fw-semibold">Scans to review:</span>
+                <span class="stat-value fs-4 fw-bold ms-auto">@Model.ScansToReview</span>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Scans: my latest + scans to review (tabs) -->
+@{
+    var activeTabId = Model.Tab == "toreview" ? "toreview" : "latest";
+    var scanTabs = new[]
+    {
+        (Id: "latest", Title: "My latest 5 scans", Icon: "bi-clock-history", Scans: Model.LatestScans ?? new List<AuditTrailReview.Model.ScanInfo>(), Empty: "No scans found. Start by scanning your first audit trail file."),
+        (Id: "toreview", Title: "My scans to review / approval", Icon: "bi-clipboard-check", Scans: Model.MyScansToReview, Empty: "No open scans are waiting for your review.")
+    };
+}
+<div class="mt-4">
+    <ul class="nav nav-tabs" id="dashboardScanTabs" role="tablist">
+        @for (var i = 0; i < scanTabs.Length; i++)
+        {
+            var t = scanTabs[i];
+            <li class="nav-item" role="presentation">
+                <button class="nav-link @(t.Id == activeTabId ? "active" : "")" id="@(t.Id)-tab" data-bs-toggle="tab"
+                        data-bs-target="#@(t.Id)-pane" type="button" role="tab"
+                        aria-controls="@(t.Id)-pane" aria-selected="@(t.Id == activeTabId ? "true" : "false")">
+                    <i class="bi @t.Icon"></i> @t.Title
+                    @if (t.Id == "toreview")
+                    {
+                        <span class="badge bg-secondary ms-1">@Model.MyScansToReviewTotal</span>
+                    }
+                </button>
+            </li>
+        }
+    </ul>
+    <div class="tab-content pt-3" id="dashboardScanTabContent">
+        @for (var i = 0; i < scanTabs.Length; i++)
+        {
+            var t = scanTabs[i];
+            <div class="tab-pane fade @(t.Id == activeTabId ? "show active" : "")" id="@(t.Id)-pane" role="tabpanel" aria-labelledby="@(t.Id)-tab">
+                @if (t.Scans.Any())
+                {
+                    <div class="table-responsive">
+                        <table class="table table-bordered table-hover table-striped sortable">
+                            <thead class="table-primary">
+                                <tr>
+                                    <th>Scan ID</th>
+                                    <th>System name</th>
+                                    <th>System ID</th>
+                                    <th>Risk class</th>
+                                    <th>Scan date</th>
+                                    <th>File name</th>
+                                    <th>File type</th>
+                                    <th class="no-sort"></th> @*  to not sort the collumn *@
+                                </tr>
+                            </thead>
+                            <tbody>
+                                @foreach (var scan in t.Scans)
+                                {
+                                    <tr>
+                                        <td>@scan.Id</td>
+                                        <td>@(scan.System?.SystemName ?? "N/A")</td>
+                                        <td>@(scan.System?.SystemPrefixID ?? "N/A")</td>
+                                        <td data-sort="@((int?)scan.System?.RiskClass ?? 0)"><partial name="_RiskBadge" model="scan.System?.RiskClass" /></td>
+                                        <td>@if (scan.ScanDate is null) { @("N/A") } else { <utc-datetime value="scan.ScanDate" /> }</td>
+                                        <td>@scan.ATFileName</td>
+                                        <td>@scan.ATFileType</td>
+                                        <td>
+                                            <a asp-page="/Scan/Details" asp-route-id="@scan.Id" class="btn btn-warning nx-2"
+                                               data-bs-toggle="tooltip" title="View details">
+                                                <i class="bi bi-eye"></i>
+                                            </a>
+                                        </td>
+                                    </tr>
+                                }
+                            </tbody>
+                        </table>
+                    </div>
+                    @if (t.Id == "toreview" && Model.ToReviewTotalPages > 1)
+                    {
+                        <nav aria-label="My scans to review / approval pages">
+                            <ul class="pagination justify-content-center">
+                                <li class="page-item @(Model.ToReviewPage <= 1 ? "disabled" : "")">
+                                    <a class="page-link" asp-page="./Index" asp-route-ToReviewPage="@(Model.ToReviewPage - 1)" asp-route-Tab="toreview"
+                                       aria-label="Previous" tabindex="@(Model.ToReviewPage <= 1 ? "-1" : null)">
+                                        <i class="bi bi-chevron-left"></i>
+                                    </a>
+                                </li>
+                                @for (var p = 1; p <= Model.ToReviewTotalPages; p++)
+                                {
+                                    <li class="page-item @(p == Model.ToReviewPage ? "active" : "")">
+                                        <a class="page-link" asp-page="./Index" asp-route-ToReviewPage="@p" asp-route-Tab="toreview">@p</a>
+                                    </li>
+                                }
+                                <li class="page-item @(Model.ToReviewPage >= Model.ToReviewTotalPages ? "disabled" : "")">
+                                    <a class="page-link" asp-page="./Index" asp-route-ToReviewPage="@(Model.ToReviewPage + 1)" asp-route-Tab="toreview"
+                                       aria-label="Next" tabindex="@(Model.ToReviewPage >= Model.ToReviewTotalPages ? "-1" : null)">
+                                        <i class="bi bi-chevron-right"></i>
+                                    </a>
+                                </li>
+                            </ul>
+                        </nav>
+                        <p class="text-center text-muted small">
+                            Page @Model.ToReviewPage of @Model.ToReviewTotalPages (@Model.MyScansToReviewTotal open scans)
+                        </p>
+                    }
+                }
+                else
+                {
+                    <div class="alert alert-info">
+                        <i class="bi bi-info-circle"></i> @t.Empty
+                    </div>
+                    @if (t.Id == "latest")
+                    {
+                        <a asp-page="/System/Index" class="btn btn-primary">
+                            <i class="bi bi-plus-circle"></i> Add system & start scanning
+                        </a>
+                    }
+                }
+            </div>
+        }
+    </div>
+</div>
+
+<!-- Quick actions: compact cards, icon + text + button on one row -->
+<div class="mt-4">
+    <h5><i class="bi bi-lightning"></i> Quick actions</h5>
+    <hr class="mt-1" />
+    <div class="row g-2">
+        <div class="col-md-4">
+            <div class="card shadow-sm h-100">
+                <div class="card-body py-2 px-3 d-flex align-items-center gap-3">
+                    <i class="bi bi-plus-circle fs-3 text-primary"></i>
+                    <div class="flex-grow-1 lh-sm">
+                        <div class="fw-semibold">Add new system</div>
+                        <small class="text-muted">Register a new system for audit trail review</small>
+                    </div>
+                    <a asp-page="/System/Create" class="btn btn-primary text-nowrap">
+                        <i class="bi bi-plus-circle"></i> Add system
+                    </a>
+                </div>
+            </div>
+        </div>
+        <div class="col-md-4">
+            <div class="card shadow-sm h-100">
+                <div class="card-body py-2 px-3 d-flex align-items-center gap-3">
+                    <i class="bi bi-file-earmark-arrow-up fs-3 text-success"></i>
+                    <div class="flex-grow-1 lh-sm">
+                        <div class="fw-semibold">Scan audit trail</div>
+                        <small class="text-muted">Upload and analyze CSV audit trail files</small>
+                    </div>
+                    <a asp-page="/System/Index" class="btn btn-success text-nowrap">
+                        <i class="bi bi-file-earmark-arrow-up"></i> Start scan
+                    </a>
+                </div>
+            </div>
+        </div>
+        <div class="col-md-4">
+            <div class="card shadow-sm h-100">
+                <div class="card-body py-2 px-3 d-flex align-items-center gap-3">
+                    <i class="bi bi-eye fs-3 text-warning"></i>
+                    <div class="flex-grow-1 lh-sm">
+                        <div class="fw-semibold">Preview file</div>
+                        <small class="text-muted">Look at an audit trail file before scanning it</small>
+                    </div>
+                    <a asp-page="/Scan/Preview" class="btn btn-warning text-nowrap">
+                        <i class="bi bi-eye"></i> Preview file
+                    </a>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+@section Scripts {
+    <script>
+        document.addEventListener('DOMContentLoaded', function () {
+            var tooltipEls = document.querySelectorAll('[data-bs-toggle="tooltip"]');
+            tooltipEls.forEach(function (el) {
+                new bootstrap.Tooltip(el);
+            });
+        });
+    </script>
+}
+

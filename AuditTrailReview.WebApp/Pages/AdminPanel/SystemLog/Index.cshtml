@@ -1,0 +1,185 @@
+@page
+@model AuditTrailReview.WebApp.Pages.AdminPanel.SystemLog.IndexModel
+
+@{
+    ViewData["Title"] = "System Log";
+    var routeValues = Model.FilterRouteValues();
+}
+
+<partial name="_Breadcrumb" model="@(new[] { new BreadcrumbItem("Admin Panel"), new BreadcrumbItem("System log") })" />
+
+<hr />
+
+<p class="text-muted small mb-3">
+    Technical warnings and errors written by the web application, Integration Hub API and Worker Service.
+    This log is for troubleshooting and is not part of the GxP audit trail (see Logs &gt; Audit trail log).
+    To find the entries behind an error page, enter the <strong>Reference</strong> the user saw as the correlation ID.
+</p>
+
+@if (!Model.IsAvailable)
+{
+    <div class="alert alert-info" role="status" id="systemLogUnavailable">
+        <i class="bi bi-info-circle"></i>
+        The system log is stored only when the application runs on SQL Server.
+        On this installation log events are written to the console output (for example <code>docker logs</code>).
+    </div>
+    return;
+}
+
+<form method="get" asp-page="./Index" class="row g-2 align-items-end mb-3" id="systemLogFilter">
+    <div class="col-sm-6 col-lg-2">
+        <label for="Level" class="form-label small mb-1">Level</label>
+        <select id="Level" name="Level" class="form-select">
+            <option value="">All</option>
+            @foreach (var level in AuditTrailReview.WebApp.Pages.AdminPanel.SystemLog.IndexModel.Levels)
+            {
+                <option value="@level" selected="@(string.Equals(Model.Level, level, StringComparison.Ordinal))">@level</option>
+            }
+        </select>
+    </div>
+    <div class="col-sm-6 col-lg-3">
+        <label for="Application" class="form-label small mb-1">Application</label>
+        <select id="Application" name="Application" class="form-select">
+            <option value="">All</option>
+            @foreach (var app in Model.Applications)
+            {
+                <option value="@app" selected="@(string.Equals(Model.Application, app, StringComparison.Ordinal))">@ShortApplication(app)</option>
+            }
+        </select>
+    </div>
+    <div class="col-sm-6 col-lg-2">
+        <label for="ErrorCode" class="form-label small mb-1">Error code</label>
+        <input id="ErrorCode" type="text" name="ErrorCode" value="@Model.ErrorCode" class="form-control" placeholder="ATR-4002" />
+    </div>
+    <div class="col-sm-6 col-lg-3">
+        <label for="CorrelationId" class="form-label small mb-1">Correlation ID (Reference)</label>
+        <input id="CorrelationId" type="text" name="CorrelationId" value="@Model.CorrelationId" class="form-control" />
+    </div>
+    <div class="col-sm-6 col-lg-2">
+        <label for="From" class="form-label small mb-1">From (UTC)</label>
+        <input id="From" type="date" name="From" value="@Model.From?.ToString("yyyy-MM-dd")" class="form-control" />
+    </div>
+    <div class="col-sm-6 col-lg-2">
+        <label for="To" class="form-label small mb-1">To (UTC)</label>
+        <input id="To" type="date" name="To" value="@Model.To?.ToString("yyyy-MM-dd")" class="form-control" />
+    </div>
+    <div class="col-sm-8 col-lg-4">
+        <label for="SearchTerm" class="form-label small mb-1">Text</label>
+        <input id="SearchTerm" type="text" name="SearchTerm" value="@Model.SearchTerm" class="form-control"
+               placeholder="Search message or source..." />
+    </div>
+    <div class="col-auto">
+        <button type="submit" class="btn btn-primary">
+            <i class="bi bi-search"></i> Search
+        </button>
+    </div>
+    @if (Model.HasFilters)
+    {
+        <div class="col-auto">
+            <a asp-page="./Index" class="btn btn-outline-secondary">Clear</a>
+        </div>
+    }
+</form>
+
+<table class="table table-bordered table-hover table-striped" id="systemLogTable">
+    <thead class="table-primary">
+        <tr>
+            <th>Timestamp</th>
+            <th>Level</th>
+            <th>Error code</th>
+            <th>Application</th>
+            <th>Message</th>
+            <th>Correlation ID</th>
+            <th></th>
+        </tr>
+    </thead>
+    <tbody>
+        @if (Model.Entries.Count == 0)
+        {
+            <tr>
+                <td colspan="7" class="text-center text-muted py-4">
+                    <i class="bi bi-inbox"></i>
+                    @(Model.HasFilters ? "No entries match the filter." : "No system log entries found.")
+                </td>
+            </tr>
+        }
+        @foreach (var item in Model.Entries)
+        {
+            <tr>
+                <td class="text-nowrap"><utc-datetime value="item.TimeStamp" /></td>
+                <td><span class="badge @LevelBadge(item.Level)">@item.Level</span></td>
+                <td class="text-nowrap">@item.ErrorCode</td>
+                <td class="text-nowrap" title="@item.Application">@ShortApplication(item.Application)</td>
+                <td class="text-break">
+                    @item.Message
+                    @if (item.HasException)
+                    {
+                        <span class="badge bg-secondary ms-1" title="This entry has exception details">exception</span>
+                    }
+                </td>
+                <td class="text-break small">
+                    @if (!string.IsNullOrEmpty(item.CorrelationId))
+                    {
+                        <a asp-page="./Index" asp-route-CorrelationId="@item.CorrelationId" title="Show all entries with this correlation ID">@item.CorrelationId</a>
+                    }
+                </td>
+                <td class="text-nowrap">
+                    <a asp-page="./Details" asp-route-id="@item.Id" class="btn btn-sm btn-outline-primary">Details</a>
+                </td>
+            </tr>
+        }
+    </tbody>
+</table>
+
+@if (Model.TotalPages > 1)
+{
+    <nav aria-label="System log pages">
+        <ul class="pagination justify-content-center">
+            <li class="page-item @(Model.PageNumber <= 1 ? "disabled" : "")">
+                <a class="page-link" asp-page="./Index" asp-all-route-data="routeValues" asp-route-PageNumber="@(Model.PageNumber - 1)"
+                   aria-label="Previous" tabindex="@(Model.PageNumber <= 1 ? "-1" : null)">
+                    <i class="bi bi-chevron-left"></i>
+                </a>
+            </li>
+            @foreach (var p in Model.PageNumbersToDisplay)
+            {
+                if (p is null)
+                {
+                    <li class="page-item disabled"><span class="page-link">&hellip;</span></li>
+                }
+                else
+                {
+                    <li class="page-item @(p == Model.PageNumber ? "active" : "")">
+                        <a class="page-link" asp-page="./Index" asp-all-route-data="routeValues" asp-route-PageNumber="@p">@p</a>
+                    </li>
+                }
+            }
+            <li class="page-item @(Model.PageNumber >= Model.TotalPages ? "disabled" : "")">
+                <a class="page-link" asp-page="./Index" asp-all-route-data="routeValues" asp-route-PageNumber="@(Model.PageNumber + 1)"
+                   aria-label="Next" tabindex="@(Model.PageNumber >= Model.TotalPages ? "-1" : null)">
+                    <i class="bi bi-chevron-right"></i>
+                </a>
+            </li>
+        </ul>
+    </nav>
+}
+<p class="text-center text-muted small">
+    Page @Model.PageNumber of @Model.TotalPages
+    (@Model.TotalCount total entr@(Model.TotalCount == 1 ? "y" : "ies")@(Model.HasFilters ? " matching the filter" : "")).
+</p>
+
+@functions {
+    static string LevelBadge(string? level) => level switch
+    {
+        "Fatal" => "bg-dark",
+        "Error" => "bg-danger",
+        "Warning" => "bg-warning text-dark",
+        _ => "bg-secondary"
+    };
+
+    // "AuditTrailReview.IntegrationHub.WorkerService" -> "IntegrationHub.WorkerService"
+    static string? ShortApplication(string? application) =>
+        application is not null && application.StartsWith("AuditTrailReview.", StringComparison.Ordinal)
+            ? application["AuditTrailReview.".Length..]
+            : application;
+}

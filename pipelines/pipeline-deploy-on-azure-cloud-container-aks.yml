@@ -1,0 +1,437 @@
+# Deploys one customer environment to Azure Kubernetes Service (AKS): the Kubernetes alternative
+# to pipeline-deploy-on-azure-cloud-container-apps.yml (Azure Container Apps). Run manually (trigger: none).
+#
+# Same foundation as the Container Apps pipeline (deploy/infra/foundation.bicep: ACR, Key Vault,
+# Azure SQL with Entra-only auth, the apps' managed identity, the seeded secrets) and the same
+# Build and Database stages; the Provision, Build and Database steps below are copies of that
+# pipeline's, so keep them in step when changing either. What differs:
+#   - Provision also deploys deploy/infra/aks.bicep (cluster, workload identity federation,
+#     Key Vault CSI driver, Gateway API with a static public IP, Container Insights,
+#     maintenance windows);
+#   - Rollout installs cert-manager and the Helm chart deploy/helm/atr instead of apps.bicep.
+#
+# One-time setup per Azure DevOps project: the same service connection and "atr-<resourceGroup>"
+# Environment as the Container Apps pipeline (see deploy/README.md). The service connection's
+# identity is additionally granted "Azure Kubernetes Service RBAC Cluster Admin" on the cluster
+# by this pipeline (it needs Owner or User Access Administrator, as for the other pipeline).
+#
+# Hostnames: WebApp = <baseDomain>, API = api.<baseDomain>, MCP = mcp.<baseDomain>. Create DNS A
+# records for all three (or a wildcard *.<baseDomain> plus <baseDomain>) pointing at the
+# gateway IP. It is a static IP created by the Provision stage, which prints it, so DNS can be set
+# up before the Rollout stage runs. Keep baseDomain = auto to use <gateway-ip>.nip.io (test only:
+# relies on a public wildcard-DNS service and on Let's Encrypt's shared rate limit for it).
+
+trigger: none
+
+parameters:
+- name: resourceGroup
+  displayName: Resource group (created if missing; one environment per group)
+  type: string
+  default: rg-gxpaudittrail-aks
+- name: location
+  displayName: Azure region for the resources
+  type: string
+  default: polandcentral
+- name: azureSubscription
+  displayName: Azure Resource Manager service connection
+  type: string
+  default: atr-azure
+- name: adminEmail
+  displayName: E-mail of the initial WebApp admin account (also the Let's Encrypt contact)
+  type: string
+- name: baseDomain
+  displayName: Base hostname, e.g. atr.example.com (WebApp; API and MCP get api./mcp. prefixes). "auto" = <gateway-ip>.nip.io, test only
+  type: string
+  # Not '': Azure DevOps does not start a run while a string parameter is blank.
+  default: auto
+- name: imageTag
+  displayName: Image tag ("auto" = use the build id, which is new on every run)
+  type: string
+  default: auto
+- name: agentPool
+  displayName: Agent pool (keep "Azure Pipelines" for Microsoft-hosted ubuntu-latest, or type a self-hosted pool name)
+  type: string
+  default: Azure Pipelines
+- name: aksSkuTier
+  displayName: AKS tier (Standard = uptime SLA, Free = test environments)
+  type: string
+  default: Standard
+  values:
+  - Standard
+  - Free
+- name: nodeCount
+  displayName: Number of nodes
+  type: number
+  default: 2
+- name: certManagerVersion
+  displayName: cert-manager chart version
+  type: string
+  default: v1.21.3
+- name: openSqlFirewall
+  displayName: Temporarily open the SQL firewall for the agent IP while the schema is applied
+  type: boolean
+  default: true
+- name: deployMcp
+  displayName: Deploy the MCP server
+  type: boolean
+  default: true
+- name: runSmokeTests
+  displayName: Run smoke tests after rollout
+  type: boolean
+  default: true
+
+variables:
+- name: tag
+  ${{ if or(eq(parameters.imageTag, ''), eq(parameters.imageTag, 'auto')) }}:
+    value: $(Build.BuildId)
+  ${{ else }}:
+    value: ${{ parameters.imageTag }}
+- name: rg
+  value: ${{ parameters.resourceGroup }}
+# Must match aks.bicep's appNamespace default and the chart's serviceAccount.name.
+- name: ns
+  value: atr
+- name: release
+  value: atr
+
+stages:
+
+- stage: Provision
+  displayName: Provision Azure resources and AKS
+  jobs:
+  - deployment: Infra
+    environment: atr-${{ parameters.resourceGroup }}
+    pool:
+      ${{ if eq(parameters.agentPool, 'Azure Pipelines') }}:
+        vmImage: ubuntu-latest
+      ${{ else }}:
+        name: ${{ parameters.agentPool }}
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - checkout: self
+          - task: AzureCLI@2
+            displayName: Create resource group, deploy foundation and AKS, seed secrets
+            inputs:
+              azureSubscription: ${{ parameters.azureSubscription }}
+              scriptType: bash
+              scriptLocation: inlineScript
+              workingDirectory: $(Build.SourcesDirectory)
+              inlineScript: |
+                set -euo pipefail
+
+                if [ "$(az group exists -n "$(rg)")" != "true" ]; then
+                  echo "Creating resource group $(rg) in ${{ parameters.location }}"
+                  az group create -n "$(rg)" -l "${{ parameters.location }}" -o none
+                fi
+
+                # Pipeline identity from the access token (oid; idtyp=app for a service principal).
+                payload="$(az account get-access-token --resource https://management.azure.com --query accessToken -o tsv | cut -d. -f2 | tr '_-' '/+')"
+                while [ $(( ${#payload} % 4 )) -ne 0 ]; do payload="${payload}="; done
+                claims="$(echo "$payload" | base64 -d)"
+                oid="$(echo "$claims" | jq -r .oid)"
+                ptype="User"; [ "$(echo "$claims" | jq -r '.idtyp // empty')" = "app" ] && ptype="Application"
+                assignee_type="$([ "$ptype" = "Application" ] && echo ServicePrincipal || echo User)"
+                echo "Pipeline identity: $ptype"
+
+                az deployment group create -g "$(rg)" -n atr-foundation \
+                  --template-file deploy/infra/foundation.bicep \
+                  --parameters deployerObjectId="$oid" deployerPrincipalType="$ptype" \
+                    location="${{ parameters.location }}" \
+                  -o none
+                fout() { az deployment group show -g "$(rg)" -n atr-foundation --query "properties.outputs.$1.value" -o tsv; }
+                vault="$(fout keyVaultName)"
+
+                az deployment group create -g "$(rg)" -n atr-aks \
+                  --template-file deploy/infra/aks.bicep \
+                  --parameters location="${{ parameters.location }}" identityName="$(fout identityName)" \
+                    appNamespace="$(ns)" skuTier="${{ parameters.aksSkuTier }}" nodeCount=${{ parameters.nodeCount }} \
+                  -o none
+                aout() { az deployment group show -g "$(rg)" -n atr-aks --query "properties.outputs.$1.value" -o tsv; }
+
+                grant() {  # principal-object-id, principal-type, role, scope
+                  if [ -n "$(az role assignment list --assignee "$1" --role "$3" --scope "$4" --query '[0].id' -o tsv 2>/dev/null)" ]; then
+                    echo "Role $3 already assigned"; return 0
+                  fi
+                  for i in $(seq 1 10); do
+                    if az role assignment create --assignee-object-id "$1" --assignee-principal-type "$2" \
+                         --role "$3" --scope "$4" -o none; then echo "Granted $3"; return 0; fi
+                    echo "Retrying role $3 ($i/10)..."; sleep 15
+                  done
+                  echo "Could not assign role $3" >&2; return 1
+                }
+                grant "$oid" "$assignee_type" "AcrPush" "$(fout acrId)"
+                grant "$oid" "$assignee_type" "Key Vault Secrets Officer" "$(fout keyVaultId)"
+                grant "$(fout identityPrincipalId)" ServicePrincipal "Key Vault Secrets User" "$(fout keyVaultId)"
+                # AKS: nodes pull from ACR; the pipeline deploys with Entra ID + Azure RBAC.
+                grant "$(aout kubeletObjectId)" ServicePrincipal "AcrPull" "$(fout acrId)"
+                grant "$oid" "$assignee_type" "Azure Kubernetes Service RBAC Cluster Admin" "$(aout clusterId)"
+                # The cluster attaches the gateway's static public IP, which is in this resource
+                # group and not in the AKS-managed node group.
+                grant "$(aout clusterPrincipalId)" ServicePrincipal "Network Contributor" "$(az group show -n "$(rg)" --query id -o tsv)"
+                echo "Gateway IP (point the DNS A records here): $(aout gatewayIpAddress)"
+
+                seed() {  # name, value-generator
+                  for i in $(seq 1 20); do
+                    if az keyvault secret show --vault-name "$vault" -n "$1" -o none 2>/dev/null; then
+                      echo "Secret $1 already present"; return 0
+                    fi
+                    if az keyvault secret set --vault-name "$vault" -n "$1" --value "$($2)" -o none 2>/dev/null; then
+                      echo "Secret $1 created"; return 0
+                    fi
+                    echo "Waiting for Key Vault access ($i/20)..."; sleep 15
+                  done
+                  echo "Could not write secret $1 to $vault" >&2; return 1
+                }
+                gen_key() { openssl rand -base64 32; }
+                gen_pwd() { echo "$(openssl rand -base64 24 | tr -d '/+=' | cut -c1-20)aA1!"; }
+                seed atr-encryption-key gen_key
+                seed atr-admin-password gen_pwd
+
+- stage: Build
+  displayName: Build and push images
+  dependsOn: Provision
+  jobs:
+  - job: Images
+    pool:
+      ${{ if eq(parameters.agentPool, 'Azure Pipelines') }}:
+        vmImage: ubuntu-latest
+      ${{ else }}:
+        name: ${{ parameters.agentPool }}
+    strategy:
+      matrix:
+        webapp:
+          repository: atr-webapp
+          dockerfile: AuditTrailReview.WebApp/Dockerfile
+        api:
+          repository: atr-api
+          dockerfile: AuditTrailReview.IntegrationHub.API/Dockerfile
+        worker:
+          repository: atr-worker
+          dockerfile: AuditTrailReview.IntegrationHub.WorkerService/Dockerfile
+        ${{ if eq(parameters.deployMcp, true) }}:
+          mcp:
+            repository: atr-mcp
+            dockerfile: AuditTrailReview.McpServer/Dockerfile
+    steps:
+    - checkout: self
+    - task: AzureCLI@2
+      displayName: Build and push $(repository):$(tag)
+      inputs:
+        azureSubscription: ${{ parameters.azureSubscription }}
+        scriptType: bash
+        scriptLocation: inlineScript
+        workingDirectory: $(Build.SourcesDirectory)
+        inlineScript: |
+          set -euo pipefail
+          acr="$(az deployment group show -g "$(rg)" -n atr-foundation --query properties.outputs.acrName.value -o tsv)"
+          server="$(az acr show -n "$acr" --query loginServer -o tsv)"
+          az acr login -n "$acr"
+          docker build -f "$(dockerfile)" -t "$server/$(repository):$(tag)" .
+          docker push "$server/$(repository):$(tag)"
+
+- stage: Database
+  displayName: Apply SQL schema
+  dependsOn: Build
+  jobs:
+  - deployment: Schema
+    environment: atr-${{ parameters.resourceGroup }}
+    pool:
+      ${{ if eq(parameters.agentPool, 'Azure Pipelines') }}:
+        vmImage: ubuntu-latest
+      ${{ else }}:
+        name: ${{ parameters.agentPool }}
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - checkout: self
+          - task: AzureCLI@2
+            displayName: Run snapshot (if empty), incremental SQL scripts and app DB user
+            inputs:
+              azureSubscription: ${{ parameters.azureSubscription }}
+              scriptType: pscore
+              scriptLocation: inlineScript
+              workingDirectory: $(Build.SourcesDirectory)
+              inlineScript: |
+                $o = (az deployment group show -g '$(rg)' -n atr-foundation --query properties.outputs -o json | ConvertFrom-Json)
+                $openFirewall = '${{ parameters.openSqlFirewall }}' -eq 'True'
+                ./deploy/Deploy-Database.ps1 `
+                  -SqlServerName $o.sqlServerName.value `
+                  -DatabaseName $o.sqlDatabaseName.value `
+                  -ResourceGroup '$(rg)' `
+                  -AppIdentityName $o.identityName.value `
+                  -AppIdentityClientId $o.identityClientId.value `
+                  -OpenFirewall:$openFirewall
+
+- stage: Rollout
+  displayName: Helm rollout to AKS
+  dependsOn: Database
+  jobs:
+  - deployment: Apps
+    environment: atr-${{ parameters.resourceGroup }}
+    pool:
+      ${{ if eq(parameters.agentPool, 'Azure Pipelines') }}:
+        vmImage: ubuntu-latest
+      ${{ else }}:
+        name: ${{ parameters.agentPool }}
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - checkout: self
+          - task: AzureCLI@2
+            name: helm
+            displayName: Install cert-manager and the atr chart $(tag)
+            inputs:
+              azureSubscription: ${{ parameters.azureSubscription }}
+              scriptType: bash
+              scriptLocation: inlineScript
+              workingDirectory: $(Build.SourcesDirectory)
+              inlineScript: |
+                set -euo pipefail
+                fout() { az deployment group show -g "$(rg)" -n atr-foundation --query "properties.outputs.$1.value" -o tsv; }
+                aout() { az deployment group show -g "$(rg)" -n atr-aks --query "properties.outputs.$1.value" -o tsv; }
+                cluster="$(aout clusterName)"
+
+                # Entra ID sign-in (the cluster has no local admin account): kubelogin reuses the
+                # Azure CLI login of this task.
+                if ! command -v kubelogin >/dev/null; then
+                  mkdir -p "$HOME/bin"
+                  az aks install-cli --install-location "$HOME/bin/kubectl" --kubelogin-install-location "$HOME/bin/kubelogin" -o none
+                  export PATH="$HOME/bin:$PATH"
+                fi
+                az aks get-credentials -g "$(rg)" -n "$cluster" --overwrite-existing -o none
+                kubelogin convert-kubeconfig -l azurecli
+
+                # The RBAC role granted in Provision can take a few minutes to apply.
+                for i in $(seq 1 20); do
+                  kubectl auth can-i create deployments -n kube-system >/dev/null 2>&1 && break
+                  echo "Waiting for AKS RBAC ($i/20)..."; sleep 15
+                done
+
+                # Gateway API CRDs and the approuting-istio GatewayClass are installed by AKS. They
+                # must exist before cert-manager starts, or it does not watch Gateways.
+                ready=""
+                for i in $(seq 1 40); do
+                  if kubectl wait --for=condition=Accepted gatewayclass/approuting-istio --timeout=10s >/dev/null 2>&1; then
+                    ready=1; break
+                  fi
+                  echo "Waiting for GatewayClass approuting-istio ($i/40)..."; sleep 15
+                done
+                [ -n "$ready" ] || { echo "GatewayClass approuting-istio is not accepted" >&2; kubectl get gatewayclass 2>&1 || true; exit 1; }
+
+                ip="$(aout gatewayIpAddress)"
+                [ -n "$ip" ] || { echo "No gatewayIpAddress output from deployment atr-aks" >&2; exit 1; }
+                gateway="$(release)-gateway"
+
+                base='${{ parameters.baseDomain }}'
+                if [ -z "$base" ] || [ "$base" = "auto" ]; then base="$ip.nip.io"; fi
+                deploy_mcp="$([ '${{ parameters.deployMcp }}' = 'True' ] && echo true || echo false)"
+
+                # config.gatewayAPI.enabled: lets cert-manager issue certificates for Gateway
+                # listeners and answer HTTP-01 challenges through an HTTPRoute.
+                helm repo add jetstack https://charts.jetstack.io --force-update >/dev/null
+                helm upgrade --install cert-manager jetstack/cert-manager                   --namespace cert-manager --create-namespace                   --version '${{ parameters.certManagerVersion }}'                   --set crds.enabled=true --set config.gatewayAPI.enabled=true                   --wait --timeout 10m
+
+                common=(
+                  --namespace "$(ns)" --create-namespace
+                  --set-string image.registry="$(fout acrLoginServer)"
+                  --set-string azure.tenantId="$(aout tenantId)"
+                  --set-string azure.identityClientId="$(fout identityClientId)"
+                  --set-string azure.keyVaultName="$(fout keyVaultName)"
+                  --set-string sql.serverFqdn="$(fout sqlServerFqdn)"
+                  --set-string sql.database="$(fout sqlDatabaseName)"
+                  --set-string seedAccount.email='${{ parameters.adminEmail }}'
+                  --set-string gateway.publicIp.name="$(aout gatewayIpName)"
+                  --set-string gateway.publicIp.resourceGroup="$(rg)"
+                  --set-string apps.webapp.host="$base"
+                  --set-string apps.api.host="api.$base"
+                  --set-string apps.mcp.host="mcp.$base"
+                  --set apps.mcp.enabled="$deploy_mcp"
+                  --wait --timeout 15m
+                )
+
+                # Worker first: it must run the new code before the API accepts new-format jobs
+                # (same order apps.bicep enforces). On an upgrade, step 1 rolls only the worker to
+                # the new tag and keeps the rest on the deployed one; step 2 rolls everything.
+                prev="$(helm get values "$(release)" -n "$(ns)" -o json 2>/dev/null | jq -r '.image.tag // empty' || true)"
+                if [ -n "$prev" ] && [ "$prev" != "$(tag)" ]; then
+                  echo "Step 1: worker $prev -> $(tag)"
+                  helm upgrade --install "$(release)" deploy/helm/atr "${common[@]}" \
+                    --set-string image.tag="$prev" --set-string apps.worker.imageTag="$(tag)"
+                fi
+                echo "Step 2: all apps -> $(tag)"
+                helm upgrade --install "$(release)" deploy/helm/atr "${common[@]}" --set-string image.tag="$(tag)"
+
+                # helm --wait does not cover Gateways: check that the static IP was attached.
+                addr=""
+                for i in $(seq 1 40); do
+                  addr="$(kubectl get gateway "$gateway" -n "$(ns)" -o jsonpath='{.status.addresses[0].value}' 2>/dev/null || true)"
+                  [ "$addr" = "$ip" ] && break
+                  echo "Waiting for gateway IP $ip, currently '${addr}' ($i/40)..."; sleep 15
+                done
+                if [ "$addr" != "$ip" ]; then
+                  echo "Gateway $gateway did not get the static IP $ip. Check the Network Contributor role and the events below." >&2
+                  kubectl describe gateway "$gateway" -n "$(ns)" 2>&1 || true
+                  kubectl describe svc "$gateway-approuting-istio" -n "$(ns)" 2>&1 || true
+                  exit 1
+                fi
+
+                kubectl get pods -n "$(ns)" -o wide
+                echo "Gateway IP: $ip"
+                echo "DNS: point $base, api.$base and mcp.$base (A records) at $ip"
+                echo "WebApp: https://$base"
+                echo "API:    https://api.$base"
+                if [ "$deploy_mcp" = "true" ]; then echo "MCP:    https://mcp.$base"; fi
+                echo "Initial admin password is in Key Vault $(fout keyVaultName), secret atr-admin-password."
+                echo "##vso[task.setvariable variable=webUrl;isOutput=true]https://$base"
+                echo "##vso[task.setvariable variable=mcpUrl;isOutput=true]https://mcp.$base"
+
+          - ${{ if eq(parameters.runSmokeTests, true) }}:
+            - task: AzureCLI@2
+              displayName: Smoke tests
+              inputs:
+                azureSubscription: ${{ parameters.azureSubscription }}
+                scriptType: bash
+                scriptLocation: inlineScript
+                inlineScript: |
+                  set -euo pipefail
+                  export PATH="$HOME/bin:$PATH"   # kubelogin, if the previous step installed it
+                  deploy_mcp='${{ parameters.deployMcp }}'
+                  # Generous retries: on the first run the Let's Encrypt certificate is issued
+                  # after the gateway exists, which can take a couple of minutes.
+                  code() { curl -s -o /dev/null -w '%{http_code}' --max-time 30 --retry 18 --retry-delay 10 --retry-all-errors "$@" || true; }
+
+                  on_fail() {
+                    status=$?
+                    if [ $status -ne 0 ]; then
+                      echo "##[group]Pods, events, certificates"
+                      kubectl get pods,svc,gateway,httproute -n "$(ns)" -o wide 2>&1 || true
+                      kubectl describe gateway -n "$(ns)" 2>&1 || true
+                      kubectl get certificate,challenge -n "$(ns)" 2>&1 || true
+                      kubectl get events -n "$(ns)" --sort-by=.lastTimestamp 2>&1 | tail -40 || true
+                      echo "##[endgroup]"
+                      for d in $(kubectl get deploy -n "$(ns)" -o name 2>/dev/null); do
+                        echo "##[group]Logs of $d"
+                        kubectl logs "$d" -n "$(ns)" --tail 60 2>&1 || true
+                        echo "##[endgroup]"
+                      done
+                      echo "If DNS for a custom baseDomain is not set up yet, the certificate and these checks fail until it is."
+                    fi
+                  }
+                  trap on_fail EXIT
+
+                  web='$(helm.webUrl)'
+                  echo "WebApp $web/"
+                  test "$(code -L "$web/")" = "200"
+                  echo "HTTP redirects to HTTPS (301)"
+                  test "$(code "http://${web#https://}/")" = "301"
+
+                  if [ "$deploy_mcp" = "True" ]; then
+                    mcp='$(helm.mcpUrl)'
+                    echo "MCP $mcp/health (200) and /mcp without key (401)"
+                    test "$(code "$mcp/health")" = "200"
+                    test "$(code -X POST "$mcp/mcp")" = "401"
+                  fi

@@ -1,0 +1,37 @@
+# Optional override for running the PostgreSQL flavor on a developer machine (Docker Desktop).
+#
+# Why it exists: the WebApp marks its login and antiforgery cookies Secure-only, so over plain
+# http://localhost:8080 every page with a form (including Login) fails with HTTP 500 ("the current
+# request is not an SSL request"). This adds a small Caddy reverse proxy that terminates HTTPS on
+# https://localhost:8443 with a locally generated certificate, forwards to the webapp and sends
+# X-Forwarded-Proto: https. The webapp trusts X-Forwarded-* only from the compose network below.
+#
+# Usage (from the repository root; combine it with the PostgreSQL file):
+#   docker compose --project-directory . -f docker/docker-compose.postgres.yml -f docker/docker-compose.local-proxy.yml up --build -d
+#   Then open https://localhost:8443 (accept the one-time certificate warning, or trust Caddy's local
+#   CA: docker compose ... cp caddy:/data/caddy/pki/authorities/local/root.crt .).
+#
+# For a local machine only. On a server, use a real reverse proxy with a real certificate instead
+# (see the VPS guide); the certificate here is self-issued and not trusted by anyone else.
+services:
+  webapp:
+    environment:
+      # Docker's default compose networks live inside 172.16.0.0/12; the caddy container is on the
+      # same network as the webapp, so this is the only source of X-Forwarded-* the webapp accepts.
+      ForwardedHeaders__KnownNetworks__0: ${TRUSTED_PROXY_NETWORK:-172.16.0.0/12}
+
+  caddy:
+    image: caddy:2-alpine
+    depends_on:
+      - webapp
+    restart: unless-stopped
+    # Caddy issues a certificate for "localhost" from its own internal CA and proxies to the webapp.
+    command: caddy reverse-proxy --from https://localhost:8443 --to webapp:8080
+    ports:
+      - "8443:8443"
+    volumes:
+      # Keeps the generated CA, so the certificate you trusted survives restarts.
+      - caddy_data:/data
+
+volumes:
+  caddy_data:

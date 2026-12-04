@@ -1,0 +1,174 @@
+{{- /*
+Public entry point: one Gateway (AKS application routing Gateway API implementation, enabled in
+aks.bicep), one HTTPS listener and one HTTPRoute per app, and an HTTP listener that only
+redirects to HTTPS and answers Let's Encrypt HTTP-01 challenges.
+
+There is no plain-HTTP mode: the WebApp's cookies are Secure-only, so signing in over HTTP
+fails with HTTP 500. Only Gateway API resources are used, because AKS does not support Istio's
+own CRDs (EnvoyFilter, VirtualService, ...) with this implementation.
+*/ -}}
+{{- $gw := .Values.gateway -}}
+{{- $tls := $gw.tls -}}
+{{- if not (has $tls.mode (list "letsencrypt" "secret")) }}
+{{- fail (printf "gateway.tls.mode must be letsencrypt or secret, not %q" $tls.mode) }}
+{{- end }}
+{{- $gatewayName := include "atr.gatewayName" . -}}
+{{- $apps := list -}}
+{{- range $name := list "api" "webapp" "mcp" -}}
+{{- if (index $.Values.apps $name).enabled -}}
+{{- $apps = append $apps $name -}}
+{{- end -}}
+{{- end -}}
+{{- if not $apps }}
+{{- fail "enable at least one of apps.api, apps.webapp and apps.mcp" }}
+{{- end }}
+---
+# Settings AKS applies to the Service it creates for the Gateway. externalTrafficPolicy Local
+# keeps the caller's IP address, which the WebApp writes to the user login log (GxP evidence).
+# AKS requires its default port-80 probe annotations to be unset (the empty values) with Local,
+# so that the load balancer uses the Service's own health check port instead.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $gatewayName }}-options
+  labels:
+    {{- include "atr.labels" . | nindent 4 }}
+data:
+  service: |
+    metadata:
+      annotations:
+        service.beta.kubernetes.io/port_80_health-probe_port:
+        service.beta.kubernetes.io/port_80_health-probe_protocol:
+        service.beta.kubernetes.io/port_80_health-probe_request-path:
+    spec:
+      externalTrafficPolicy: Local
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: {{ $gatewayName }}
+  labels:
+    {{- include "atr.labels" . | nindent 4 }}
+  {{- if eq $tls.mode "letsencrypt" }}
+  annotations:
+    # cert-manager creates one Certificate per HTTPS listener, named after its certificateRef.
+    cert-manager.io/cluster-issuer: {{ $tls.clusterIssuer }}
+  {{- end }}
+spec:
+  gatewayClassName: {{ $gw.className }}
+  infrastructure:
+    annotations:
+      # Copied to the generated Service: attach the static public IP created by aks.bicep.
+      service.beta.kubernetes.io/azure-pip-name: {{ required "gateway.publicIp.name is required" $gw.publicIp.name | quote }}
+      service.beta.kubernetes.io/azure-load-balancer-resource-group: {{ required "gateway.publicIp.resourceGroup is required" $gw.publicIp.resourceGroup | quote }}
+    parametersRef:
+      group: ""
+      kind: ConfigMap
+      name: {{ $gatewayName }}-options
+  listeners:
+    - name: http
+      port: 80
+      protocol: HTTP
+      allowedRoutes:
+        namespaces:
+          from: Same
+    {{- range $name := $apps }}
+    - name: https-{{ $name }}
+      hostname: {{ include "atr.host" (dict "root" $ "name" $name) | quote }}
+      port: 443
+      protocol: HTTPS
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: {{ include "atr.tlsSecret" (dict "root" $ "name" $name) }}
+      allowedRoutes:
+        namespaces:
+          from: Same
+    {{- end }}
+---
+# HTTP only redirects to HTTPS. cert-manager's temporary challenge route is on the same listener
+# and hostname, but its path match is Exact, which takes precedence over this catch-all.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ .Release.Name }}-https-redirect
+  labels:
+    {{- include "atr.labels" . | nindent 4 }}
+spec:
+  parentRefs:
+    - name: {{ $gatewayName }}
+      sectionName: http
+  hostnames:
+    {{- range $name := $apps }}
+    - {{ include "atr.host" (dict "root" $ "name" $name) | quote }}
+    {{- end }}
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      filters:
+        - type: RequestRedirect
+          requestRedirect:
+            scheme: https
+            statusCode: 301
+{{- range $name := $apps }}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ $.Release.Name }}-{{ $name }}
+  labels:
+    {{- include "atr.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $name }}
+spec:
+  parentRefs:
+    - name: {{ $gatewayName }}
+      sectionName: https-{{ $name }}
+  hostnames:
+    - {{ include "atr.host" (dict "root" $ "name" $name) | quote }}
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - name: {{ $.Release.Name }}-{{ $name }}
+          port: 80
+      {{- if ne $name "mcp" }}
+      # Set explicitly so large uploads do not depend on the proxy's default. The MCP server
+      # takes no uploads and holds streaming responses open, so it gets no overall limit here.
+      timeouts:
+        request: {{ $gw.uploadTimeout | quote }}
+      {{- end }}
+{{- end }}
+{{- if and (eq $tls.mode "letsencrypt") $tls.createClusterIssuer }}
+---
+# Let's Encrypt issuer (cert-manager, installed by the pipeline with Gateway API support on).
+# HTTP-01 through the Gateway's HTTP listener, so every host needs a public DNS record pointing
+# at the Gateway's IP first; cert-manager keeps retrying until it does.
+# ClusterIssuer is cluster-wide and this solver names this release's Gateway: a second
+# environment on the same cluster needs its own gateway.tls.clusterIssuer name.
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: {{ $tls.clusterIssuer }}
+  labels:
+    {{- include "atr.labels" . | nindent 4 }}
+spec:
+  acme:
+    server: {{ $tls.acmeServer }}
+    email: {{ $tls.acmeEmail | default .Values.seedAccount.email | required "gateway.tls.acmeEmail (or seedAccount.email) is required" | quote }}
+    privateKeySecretRef:
+      name: {{ $tls.clusterIssuer }}-account
+    solvers:
+      - http01:
+          gatewayHTTPRoute:
+            parentRefs:
+              - group: gateway.networking.k8s.io
+                kind: Gateway
+                name: {{ $gatewayName }}
+                namespace: {{ .Release.Namespace }}
+                sectionName: http
+{{- end }}
